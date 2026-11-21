@@ -479,3 +479,77 @@ TEST_F(TA_ThreadPoolTest, pausedAdditionDoesNotBlockScheduling) {
 }
 
 #endif
+
+TEST_F(TA_ThreadPoolTest, pauseQueuesWorkAndRestorePreservesWorkers) {
+    std::binary_semaphore ran{0};
+    CoreAsync::TA_ThreadPool pool{1};
+    const auto original = pool.threadHandle(0);
+    pool.restore();
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        pool.pause();
+        pool.pause();
+        auto activity = CoreAsync::TA_ActivityCreator::create([&]() {
+            ran.release();
+            return std::this_thread::get_id();
+        });
+        auto result = pool.postActivity(activity, true);
+        EXPECT_FALSE(ran.try_acquire_for(std::chrono::milliseconds{50}));
+        pool.restore();
+        pool.restore();
+        EXPECT_TRUE(ran.try_acquire_for(std::chrono::seconds{2}));
+        EXPECT_EQ(result().get<std::thread::id>(), original.threadId());
+        EXPECT_EQ(pool.threadHandle(0), original);
+    }
+}
+
+TEST_F(TA_ThreadPoolTest, activityCanPauseBeforeNextQueuedActivity) {
+    std::binary_semaphore paused{0};
+    std::binary_semaphore nextRan{0};
+    CoreAsync::TA_ThreadPool pool{1};
+    auto first = CoreAsync::TA_ActivityCreator::create([&]() {
+        pool.pause();
+        paused.release();
+        return 42;
+    });
+    auto firstResult = pool.postActivity(first, true);
+    EXPECT_TRUE(paused.try_acquire_for(std::chrono::seconds{2}));
+    EXPECT_EQ(firstResult().get<int>(), 42);
+    auto next = CoreAsync::TA_ActivityCreator::create([&]() { nextRan.release(); });
+    auto nextResult = pool.postActivity(next, true);
+    EXPECT_FALSE(nextRan.try_acquire_for(std::chrono::milliseconds{50}));
+    pool.restore();
+    EXPECT_TRUE(nextRan.try_acquire_for(std::chrono::seconds{2}));
+    nextResult();
+}
+
+TEST_F(TA_ThreadPoolTest, workerAddedWhilePausedWaitsForRestore) {
+    std::binary_semaphore ran{0};
+    CoreAsync::TA_ThreadPool pool{1};
+    pool.pause();
+    const auto added = pool.addThread();
+    auto activity = CoreAsync::TA_ActivityCreator::create([&]() {
+        ran.release();
+        return std::this_thread::get_id();
+    });
+    activity->moveToThread(added);
+    activity->setStolenEnabled(false);
+    auto result = pool.postActivity(activity, true);
+    EXPECT_FALSE(ran.try_acquire_for(std::chrono::milliseconds{50}));
+    pool.restore();
+    EXPECT_TRUE(ran.try_acquire_for(std::chrono::seconds{2}));
+    EXPECT_EQ(result().get<std::thread::id>(), added.threadId());
+}
+
+TEST_F(TA_ThreadPoolTest, shutdownReleasesPausedWorkers) {
+    CoreAsync::TA_ThreadPool pool{1};
+    pool.pause();
+    auto activity = CoreAsync::TA_ActivityCreator::create([]() { return 42; });
+    auto result = pool.postActivity(activity, true);
+    // Allow the worker to reach the pause wait after acquiring its resource.
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    pool.shutDown();
+    EXPECT_EQ(pool.size(), 0u);
+    pool.pause();
+    pool.restore();
+    EXPECT_EQ(pool.size(), 0u);
+}

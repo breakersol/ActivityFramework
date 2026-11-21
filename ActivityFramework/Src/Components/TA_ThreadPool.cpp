@@ -17,8 +17,30 @@
 #include "TA_ThreadPool.h"
 
 namespace CoreAsync {
+void TA_ThreadPool::pause() {
+    auto expected = RunState::Running;
+    m_runState.compare_exchange_strong(expected, RunState::Paused, std::memory_order_release);
+}
+
+void TA_ThreadPool::restore() {
+    auto expected = RunState::Paused;
+    if (m_runState.compare_exchange_strong(expected, RunState::Running, std::memory_order_release)) {
+        m_runState.notify_all();
+    }
+}
+
+void TA_ThreadPool::waitIfPaused() {
+    m_runState.wait(RunState::Paused, std::memory_order_acquire);
+}
+
+void TA_ThreadPool::releasePauseForShutdown() {
+    m_runState.store(RunState::Stopping, std::memory_order_release);
+    m_runState.notify_all();
+}
+
 #if defined(__ANDROID__)
 void TA_ThreadPool::shutDown() {
+    releasePauseForShutdown();
     for (std::size_t idx = 0; idx < m_threads.size(); ++idx) {
         m_states[idx].stopRequested.store(true, std::memory_order_release);
         m_states[idx].resource.release();
@@ -40,11 +62,13 @@ void  TA_ThreadPool::init() {
                 m_states[idx].resource.acquire();
                 m_states[idx].isBusy.store(true, std::memory_order_release);
                 while (!m_activityQueues[idx].isEmpty()) {
+                    waitIfPaused();
                     if (auto pActivity = m_activityQueues[idx].pop(); pActivity && pActivity.value()) {
                         (*pActivity.value())();
                     }
                 }
                 std::shared_ptr<TA_ActivityProxy> pStealActivity{nullptr};
+                waitIfPaused();
                 if (trySteal(pStealActivity, idx)) {
                     (*pStealActivity)();
                 }
@@ -56,6 +80,7 @@ void  TA_ThreadPool::init() {
 }
 
 TA_ThreadPool::LocalThreadHandle TA_ThreadPool::addThread() {
+    pause();
     const std::size_t idx = m_states.size();
     m_states.emplace_back();
     m_activityQueues.emplace_back();
@@ -65,11 +90,13 @@ TA_ThreadPool::LocalThreadHandle TA_ThreadPool::addThread() {
             m_states[idx].resource.acquire();
             m_states[idx].isBusy.store(true, std::memory_order_release);
             while (!m_activityQueues[idx].isEmpty()) {
+                waitIfPaused();
                 if (auto pActivity = m_activityQueues[idx].pop(); pActivity && pActivity.value()) {
                     (*pActivity.value())();
                 }
             }
             std::shared_ptr<TA_ActivityProxy> pStealActivity{nullptr};
+            waitIfPaused();
             if (trySteal(pStealActivity, idx)) {
                 (*pStealActivity)();
             }
@@ -77,6 +104,7 @@ TA_ThreadPool::LocalThreadHandle TA_ThreadPool::addThread() {
         }
         TA_CommonTools::debugInfo(META_STRING("Shut down successuflly!\n"));
     });
+    restore();
     return LocalThreadHandle{m_threads[idx].get_id(), idx};
 }
 
@@ -98,6 +126,7 @@ bool TA_ThreadPool::trySteal(std::shared_ptr<TA_ActivityProxy> &stolenActivity, 
 }
 #else
 void TA_ThreadPool::shutDown() {
+    releasePauseForShutdown();
     for (std::size_t idx = 0; idx < m_threads.size(); ++idx) {
         m_threads[idx].request_stop();
         m_states[idx].resource.release();
@@ -114,11 +143,13 @@ void  TA_ThreadPool::init() {
                 m_states[idx].resource.acquire();
                 m_states[idx].isBusy.store(true, std::memory_order_release);
                 while (!m_activityQueues[idx].isEmpty()) {
+                    waitIfPaused();
                     if (auto pActivity = m_activityQueues[idx].pop(); pActivity && pActivity.value()) {
                         pActivity.value()->operator()();
                     }
                 }
                 std::shared_ptr<TA_ActivityProxy> pStolenActivity{nullptr};
+                waitIfPaused();
                 if (trySteal(pStolenActivity, idx)) {
                     (*pStolenActivity)();
                 }
@@ -130,6 +161,7 @@ void  TA_ThreadPool::init() {
 }
 
 TA_LocalThreadHandle TA_ThreadPool::addThread() {
+    pause();
     const std::size_t idx = m_states.size();
     m_states.emplace_back();
     m_activityQueues.emplace_back();
@@ -139,11 +171,13 @@ TA_LocalThreadHandle TA_ThreadPool::addThread() {
             m_states[idx].resource.acquire();
             m_states[idx].isBusy.store(true, std::memory_order_release);
             while (!m_activityQueues[idx].isEmpty()) {
+                waitIfPaused();
                 if (auto pActivity = m_activityQueues[idx].pop(); pActivity && pActivity.value()) {
                     pActivity.value()->operator()();
                 }
             }
             std::shared_ptr<TA_ActivityProxy> pStolenActivity{nullptr};
+            waitIfPaused();
             if (trySteal(pStolenActivity, idx)) {
                 (*pStolenActivity)();
             }
@@ -151,6 +185,7 @@ TA_LocalThreadHandle TA_ThreadPool::addThread() {
         }
         TA_CommonTools::debugInfo(META_STRING("Shut down successuflly!\n"));
     });
+    restore();
     return LocalThreadHandle{m_threads[idx].get_id(), idx};
 }
 

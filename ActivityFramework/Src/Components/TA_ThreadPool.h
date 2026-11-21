@@ -27,6 +27,7 @@
 #include <deque>
 #include <semaphore>
 #include <memory>
+#include <atomic>
 
 namespace CoreAsync {
 
@@ -82,6 +83,13 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
     TA_ThreadPool &operator=(TA_ThreadPool &&pool) = delete;
 
     void shutDown();
+
+    // Cooperative pause: already admitted activities may finish. Does not wait
+    // for running activities; submissions remain allowed while paused.
+    void pause();
+
+    // Resume the existing workers. Does not restart a shut-down pool.
+    void restore();
 
     LocalThreadHandle topPriorityThread(std::thread::id depencyThread) const {
         return selectTopPriorityThread(&depencyThread);
@@ -230,6 +238,12 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
     void init();
     bool trySteal(std::shared_ptr<TA_ActivityProxy> &stolenActivity, std::size_t excludedIdx);
 
+    enum class RunState { Running, Paused, Stopping };
+
+    void waitIfPaused();
+
+    void releasePauseForShutdown();
+
     void waitStationary() {
         bool expected = true;
         m_isStationary.wait(false, std::memory_order_acquire);
@@ -246,7 +260,7 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
     std::deque<QueueType> m_activityQueues;
     std::deque<std::size_t> m_stealIdxs;
     std::atomic_bool m_isStationary{false};
-    std::atomic_bool m_requestPause{false};
+    std::atomic<RunState> m_runState{RunState::Running};
 };
 
 struct ACTIVITY_FRAMEWORK_EXPORT TA_ThreadHolder {
