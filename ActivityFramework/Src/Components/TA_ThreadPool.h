@@ -244,22 +244,11 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
 
     void releasePauseForShutdown();
 
-    void waitStationary() {
-        bool expected = true;
-        m_isStationary.wait(false, std::memory_order_acquire);
-    }
-
-    void notifyStationary() {
-        m_isStationary.store(true, std::memory_order_release);
-        m_isStationary.notify_all();
-    }
-
   private:
     std::deque<PlatformSelector::ThreadState> m_states;
     std::deque<LocalThread> m_threads;
     std::deque<QueueType> m_activityQueues;
     std::deque<std::size_t> m_stealIdxs;
-    std::atomic_bool m_isStationary{false};
     std::atomic<RunState> m_runState{RunState::Running};
 };
 
