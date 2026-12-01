@@ -41,29 +41,33 @@ void TA_ThreadPool::releasePauseForShutdown() {
 #if defined(__ANDROID__)
 void TA_ThreadPool::shutDown() {
     releasePauseForShutdown();
-    for (std::size_t idx = 0; idx < m_threads.size(); ++idx) {
-        m_states[idx].stopRequested.store(true, std::memory_order_release);
-        m_states[idx].resource.release();
-        m_states[idx].isBusy.store(false, std::memory_order_release);
+    std::size_t threadSize = size();
+    for (std::size_t idx = 0; idx < threadSize; ++idx) {
+        auto worker = getWorker(idx);
+        worker->m_state.stopRequested.store(true, std::memory_order_release);
+        worker->m_state.resource.release();
+        worker->m_state.isBusy.store(false, std::memory_order_release);
     }
-    std::ranges::for_each(m_threads, [](std::thread &thread) {
-        if (thread.joinable()) {
-            thread.join();
+    std::ranges::for_each(m_workers, [](std::unique_ptr<Worker> &worker) {
+        if (worker->m_thread.joinable()) {
+            worker->m_thread.join();
         }
     });
-    m_threads.clear();
+    // m_workers.clear();
 }
 
 void  TA_ThreadPool::init() {
-    for (std::size_t idx = 0; idx < m_states.size(); ++idx) {
-        m_stealIdxs[idx] = (idx + 1) % m_stealIdxs.size();
-        m_threads.emplace_back([&, idx]() {  
-            while(!m_states[idx].stopRequested.load(std::memory_order_acquire)) {
-                m_states[idx].resource.acquire();
-                m_states[idx].isBusy.store(true, std::memory_order_release);
-                while (!m_activityQueues[idx].isEmpty()) {
+    std::size_t threadSize = size();
+    for (std::size_t idx = 0; idx < threadSize; ++idx) {
+        auto worker = m_workers[idx].get();
+        worker->m_stealIdx = (idx + 1) % threadSize;
+        worker->m_thread = std::thread([&, idx]() {
+            while(!worker->m_state.stopRequested.load(std::memory_order_acquire)) {
+                worker->m_state.resource.acquire();
+                worker->m_state.isBusy.store(true, std::memory_order_release);
+                while (!worker->m_activityQueue.isEmpty()) {
                     waitIfPaused();
-                    if (auto pActivity = m_activityQueues[idx].pop(); pActivity && pActivity.value()) {
+                    if (auto pActivity = worker->m_activityQueue.pop(); pActivity && pActivity.value()) {
                         (*pActivity.value())();
                     }
                 }
@@ -72,60 +76,40 @@ void  TA_ThreadPool::init() {
                 if (trySteal(pStealActivity, idx)) {
                     (*pStealActivity)();
                 }
-                m_states[idx].isBusy.store(false, std::memory_order_release);
+                worker->m_state.isBusy.store(false, std::memory_order_release);
             }
             TA_CommonTools::debugInfo(META_STRING("Shut down successuflly!\n"));
         });
     }
 }
 
-TA_ThreadPool::LocalThreadHandle TA_ThreadPool::addThread() {
-    pause();
-    const std::size_t idx = m_states.size();
-    m_states.emplace_back();
-    m_activityQueues.emplace_back();
-    m_stealIdxs.emplace_back((idx + 1) % (idx + 1));
-    m_threads.emplace_back([&, idx]() {
-        while(!m_states[idx].stopRequested.load(std::memory_order_acquire)) {
-            m_states[idx].resource.acquire();
-            m_states[idx].isBusy.store(true, std::memory_order_release);
-            while (!m_activityQueues[idx].isEmpty()) {
-                waitIfPaused();
-                if (auto pActivity = m_activityQueues[idx].pop(); pActivity && pActivity.value()) {
-                    (*pActivity.value())();
-                }
-            }
-            std::shared_ptr<TA_ActivityProxy> pStealActivity{nullptr};
-            waitIfPaused();
-            if (trySteal(pStealActivity, idx)) {
-                (*pStealActivity)();
-            }
-            m_states[idx].isBusy.store(false, std::memory_order_release);
-        }
-        TA_CommonTools::debugInfo(META_STRING("Shut down successuflly!\n"));
-    });
-    restore();
-    return LocalThreadHandle{m_threads[idx].get_id(), idx};
+std::optional<TA_ThreadPool::LocalThreadHandle> TA_ThreadPool::addThread() {
+    auto [worker, idx] = emplace();
+    return worker ? std::optional<LocalThreadHandle>{LocalThreadHandle{worker->m_thread.get_id(), idx}} : std::nullopt;
 }
 
 bool TA_ThreadPool::trySteal(std::shared_ptr<TA_ActivityProxy> &stolenActivity, std::size_t excludedIdx) {
-    std::size_t startIdx{m_stealIdxs[excludedIdx]};
+    auto excludeWorker = getWorker(excludedIdx);
+    std::size_t startIdx{excludeWorker->m_stealIdx};
     std::size_t idx{startIdx};
+    std::size_t threadSize = size();
     do {
         if (idx != excludedIdx) {
-            auto activity = m_activityQueues[idx].tryPopStealable();
+            auto worker = getWorker(idx);
+            auto activity = worker->m_activityQueue.tryPopStealable();
             if (activity && activity.value()) {
                 stolenActivity = std::move(activity.value());
                 return true;
             }
         }
-        idx = (idx + 1) % m_threads.size();
+        idx = (idx + 1) % threadSize;
     } while (idx != startIdx);
     stolenActivity = nullptr;
     return false;
 }
 #else
 void TA_ThreadPool::shutDown() {
+    std::lock_guard<std::shared_mutex> lock(m_addThreadMutex);
     releasePauseForShutdown();
     for (std::size_t idx = 0; idx < m_threads.size(); ++idx) {
         m_threads[idx].request_stop();
@@ -161,7 +145,7 @@ void  TA_ThreadPool::init() {
 }
 
 TA_LocalThreadHandle TA_ThreadPool::addThread() {
-    pause();
+    std::lock_guard<std::shared_mutex> lock(m_addThreadMutex);
     const std::size_t idx = m_states.size();
     m_states.emplace_back();
     m_activityQueues.emplace_back();
@@ -185,7 +169,6 @@ TA_LocalThreadHandle TA_ThreadPool::addThread() {
         }
         TA_CommonTools::debugInfo(META_STRING("Shut down successuflly!\n"));
     });
-    restore();
     return LocalThreadHandle{m_threads[idx].get_id(), idx};
 }
 
