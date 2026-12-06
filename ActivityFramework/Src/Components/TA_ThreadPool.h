@@ -105,6 +105,9 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
 
     template <ActivityType Activity>
     [[nodiscard]] auto postActivity(Activity *pActivity, bool autoDelete = false) -> TA_ActivityResultFetcher {
+        if(m_runState.load(std::memory_order_acquire) == RunState::Stopping) {
+            throw std::runtime_error("Thread pool is shutting down, cannot post new activities");
+        }
         if (!pActivity)
             throw std::invalid_argument("Activity is null");
         std::shared_ptr<TA_ActivityProxy> pProxy{std::make_shared<TA_ActivityProxy>(pActivity, autoDelete)};
@@ -112,6 +115,9 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
     }
 
     [[nodiscard]] auto postActivity(TA_ActivityProxy *&pActivity) -> TA_ActivityResultFetcher {
+        if(m_runState.load(std::memory_order_acquire) == RunState::Stopping) {
+            throw std::runtime_error("Thread pool is shutting down, cannot post new activities");
+        }
         if (!pActivity)
             throw std::invalid_argument("Activity proxy is null");
         auto weakRef = pActivity->weakRef();
@@ -122,6 +128,9 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
     }
 
     [[nodiscard]] auto postActivity(const std::shared_ptr<TA_ActivityProxy> &pActivity) -> TA_ActivityResultFetcher {
+        if(m_runState.load(std::memory_order_acquire) == RunState::Stopping) {
+            throw std::runtime_error("Thread pool is shutting down, cannot post new activities");
+        }
         if (!pActivity)
             throw std::invalid_argument("Activity proxy is null");
         return enqueueProxy(pActivity);
@@ -145,12 +154,7 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
             && getWorker(handle.index())->m_thread.get_id() == handle.threadId();
     }
 
-    void setThreadDetached(LocalThreadHandle handle) {
-        if (!contains(handle)) {
-            throw std::invalid_argument("Thread handle does not belong to this thread pool");
-        }
-        getWorker(handle.index())->m_thread.detach();
-    }
+    void setThreadDetached(LocalThreadHandle handle);
 
   private:
     TA_ActivityResultFetcher enqueueProxy(const std::shared_ptr<TA_ActivityProxy> &activity) {
@@ -176,10 +180,13 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
     }
 
     struct Worker {
-        PlatformSelector::ThreadState m_state;
+        Worker(LocalThread thread, std::size_t stealIdx) : m_thread(std::move(thread)), m_stealIdx(stealIdx) {}
+
+        PlatformSelector::ThreadState m_state{};
         LocalThread m_thread;
-        QueueType m_activityQueue;
+        QueueType m_activityQueue{};
         std::size_t m_stealIdx;
+        std::atomic_bool m_detached{false};
     };
 
     struct ThreadSnapshot {
@@ -256,42 +263,9 @@ class ACTIVITY_FRAMEWORK_EXPORT TA_ThreadPool {
 
     void releasePauseForShutdown();
 
-    auto emplace() -> std::tuple<Worker*, std::size_t> {
-        std::size_t idx {};
-        auto workerPtr = std::make_unique<Worker>(PlatformSelector::ThreadState{}, LocalThread{}, QueueType{}, 0);
-        Worker* rawPtr = workerPtr.get();
-        {
-            std::unique_lock lock(m_operationMutex);
-            idx = size();
-            auto runningExp = [&, idx]() {
-                auto worker = getWorker(idx);
-                while(!worker->m_state.stopRequested.load(std::memory_order_acquire)) {
-                    worker->m_state.resource.acquire();
-                    worker->m_state.isBusy.store(true, std::memory_order_release);
-                    while (!worker->m_activityQueue.isEmpty()) {
-                        waitIfPaused();
-                        if (auto pActivity = worker->m_activityQueue.pop(); pActivity && pActivity.value()) {
-                            (*pActivity.value())();
-                        }
-                    }
-                    std::shared_ptr<TA_ActivityProxy> pStealActivity{nullptr};
-                    waitIfPaused();
-                    if (trySteal(pStealActivity, idx)) {
-                        (*pStealActivity)();
-                    }
-                    worker->m_state.isBusy.store(false, std::memory_order_release);
-                }
-                TA_CommonTools::debugInfo(META_STRING("Shut down successuflly!\n"));
-            };
-            m_workers.emplace_back(std::move(workerPtr));
-            rawPtr->m_stealIdx = (idx + 1) % (idx + 1);
-            rawPtr->m_thread = LocalThread(std::move(runningExp));
-            m_size.fetch_add(1, std::memory_order_release);
-        }
-        return {rawPtr, idx};
-    }
+    std::optional<LocalThreadHandle> emplace();
 
-    Worker* getWorker(std::size_t idx) const {
+    Worker * getWorker(std::size_t idx) const {
         std::shared_lock lock(m_operationMutex);
         if (idx >= m_workers.size()) {
             throw std::out_of_range("Worker index is out of range");
